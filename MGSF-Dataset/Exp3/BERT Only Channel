@@ -1,0 +1,148 @@
+import torch
+import torch.nn as nn
+from transformers import BertModel
+from torchcrf import CRF
+
+
+class DilatedCNN(nn.Module):
+    def __init__(self, input_dim, kernel_size=3, dilations=(1, 2, 3)):
+        super().__init__()
+        self.convs = nn.ModuleList([
+            nn.Conv1d(
+                input_dim,
+                input_dim,
+                kernel_size=kernel_size,
+                padding=d * (kernel_size // 2),
+                dilation=d
+            )
+            for d in dilations
+        ])
+
+    def forward(self, x):
+        x = x.transpose(1, 2)  # [B, H, L]
+        outs = [conv(x) for conv in self.convs]
+        out = torch.mean(torch.stack(outs, dim=0), dim=0)
+        return out.transpose(1, 2)  # [B, L, H]
+
+
+class BERT_Only_Channel(nn.Module):
+
+    def __init__(
+        self,
+        bert_path,
+        num_labels,
+        char_lstm_hidden=256,
+        dilated_kernel_size=3,
+        dilations=(1, 2, 3),
+        dropout=0.1
+    ):
+        super().__init__()
+
+
+        self.bert = BertModel.from_pretrained(bert_path)
+        bert_hidden = self.bert.config.hidden_size
+
+
+        self.char_bilstm = nn.LSTM(
+            bert_hidden,
+            char_lstm_hidden,
+            bidirectional=True,
+            batch_first=True
+        )
+
+        self.dilated_cnn = DilatedCNN(
+            char_lstm_hidden * 2,
+            kernel_size=dilated_kernel_size,
+            dilations=dilations
+        )
+
+        self.char_norm = nn.LayerNorm(char_lstm_hidden * 2)
+        self.char_dropout = nn.Dropout(dropout)
+
+
+        fusion_dim = char_lstm_hidden * 2
+        self.dropout = nn.Dropout(dropout)
+        self.fc = nn.Linear(fusion_dim, num_labels)
+        self.crf = CRF(num_labels, batch_first=True)
+
+
+    def _subword_to_token_pooling(self, bert_out, word_ids_batch, token_lens):
+
+        B, _, H = bert_out.size()
+        device = bert_out.device
+        max_tok_len = max(token_lens)
+
+        token_feats = torch.zeros(B, max_tok_len, H, device=device)
+        token_counts = torch.zeros(B, max_tok_len, 1, device=device)
+
+        for b in range(B):
+            for sw_idx, wid in enumerate(word_ids_batch[b]):
+                if wid is None or wid >= token_lens[b]:
+                    continue
+                token_feats[b, wid] += bert_out[b, sw_idx]
+                token_counts[b, wid] += 1
+
+        token_feats = token_feats / token_counts.clamp(min=1.0)
+        return token_feats
+
+
+    def forward(
+        self,
+        input_ids,
+        attention_mask,
+        token_list_batch,
+        word_ids_batch,
+        labels=None
+    ):
+
+        bert_out = self.bert(
+            input_ids,
+            attention_mask=attention_mask
+        ).last_hidden_state  # [B, L_sub, H]
+
+        token_lens = [len(tokens) for tokens in token_list_batch]
+
+
+        token_bert = self._subword_to_token_pooling(
+            bert_out,
+            word_ids_batch,
+            token_lens
+        )
+
+        char_lstm_out, _ = self.char_bilstm(token_bert)
+        char_feat = self.dilated_cnn(char_lstm_out)
+        char_feat = self.char_norm(char_feat)
+        char_feat = self.char_dropout(char_feat)
+
+
+        fusion = char_feat
+        fusion = self.dropout(fusion)
+        emissions = self.fc(fusion)
+
+
+        B, L, _ = emissions.size()
+        token_mask = torch.zeros(B, L, dtype=torch.bool, device=emissions.device)
+        for b, l in enumerate(token_lens):
+            token_mask[b, :l] = 1
+
+        if labels is not None:
+            return -self.crf(emissions, labels, mask=token_mask, reduction="mean")
+        else:
+            return emissions
+
+    def decode(self, input_ids, attention_mask, token_list_batch, word_ids_batch):
+        self.eval()
+        with torch.no_grad():
+            emissions = self.forward(
+                input_ids,
+                attention_mask,
+                token_list_batch,
+                word_ids_batch,
+                labels=None
+            )
+            token_lens = [len(tokens) for tokens in token_list_batch]
+            B, L, _ = emissions.size()
+            mask = torch.zeros(B, L, dtype=torch.bool, device=emissions.device)
+            for b, l in enumerate(token_lens):
+                mask[b, :l] = 1
+            return self.crf.decode(emissions, mask=mask)
