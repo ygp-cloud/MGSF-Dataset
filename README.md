@@ -1,4 +1,4 @@
-# MGSF-Dataset
+# MGSF
 
 This repository contains the code and data associated with our paper titled “MGSF:A Multi-Granularity Structural-Semantic Collaborative Framework for Named Entity Recognition in Classical Chinese Poetry.”
 
