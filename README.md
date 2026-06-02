@@ -4,7 +4,7 @@ This repository contains the code and data associated with our paper titled “M
 
 ---
 ## The main research content includes
-The MGSR framework is based on the classic BERT-BiLSTM-CRF sequence labeling model. Based on this, this study proposes the following three optimization measures:
+The MGSF framework is based on the classic BERT-BiLSTM-CRF sequence labeling model. Based on this, this study proposes the following three optimization measures:
 - Multi-Granularity Structural Representation
 - Multi-Scale Dilated Convolutional Semantic Encoding
 - Dual Semantic-Structural Fusion Framework
